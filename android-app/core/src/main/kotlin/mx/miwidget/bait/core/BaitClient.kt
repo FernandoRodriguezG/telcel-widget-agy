@@ -217,7 +217,12 @@ class BaitClient(
             null
         }
 
-        val attempts: List<String?> = if (token == null) listOf(null) else headerOrder(discovery.tokenHeader, null)
+        // Bait limita las consultas (429): con el encabezado del bundle no se prueban los demás
+        val attempts: List<String?> = when {
+            token == null -> listOf(null)
+            discovery.tokenHeader != null -> listOf(discovery.tokenHeader)
+            else -> TOKEN_HEADERS
+        }
         var consumptionOk = false
         for (name in attempts) {
             val label = if (name == null) "Consumo sin token" else "Consumo con token en $name"
