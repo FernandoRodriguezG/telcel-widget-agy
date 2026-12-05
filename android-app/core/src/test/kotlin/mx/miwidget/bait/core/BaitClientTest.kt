@@ -1,6 +1,8 @@
 package mx.miwidget.bait.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Test
@@ -56,4 +58,43 @@ class BaitClientTest {
         assertEquals("5512345678", BaitClient.normalizePhone("+52 1 55 1234 5678"))
         assertNull(BaitClient.normalizePhone("123"))
     }
+
+    @Test
+    fun discoversKeyInEsbuildBundleName() {
+        val http = HttpGet { url, _ ->
+            when (url) {
+                "https://mibait.com" -> """<script src="/main-AB12CD34.js" type="module"></script>"""
+                "https://mibait.com/main-AB12CD34.js" -> """const e={xOrdService: "ABCDEF0123456789ABCDEF0123456789"}"""
+                else -> throw IOException("inesperado $url")
+            }
+        }
+        val discovery = BaitClient(http).discoverKey()
+        assertEquals(true, discovery.dynamic)
+        assertEquals("abcdef0123456789abcdef0123456789", discovery.key)
+        assertEquals("/main-AB12CD34.js", discovery.bundle)
+    }
+
+    @Test
+    fun diagnoseReportsEachStepAndMasksPhone() {
+        val http = object : HttpGet {
+            override fun get(url: String, headers: Map<String, String>) = fetch(url, headers).body
+            override fun fetch(url: String, headers: Map<String, String>) = when {
+                url == "https://mibait.com" -> HttpResponse(200, """<script src="main-XYZ.js"></script>""")
+                url.endsWith("main-XYZ.js") -> HttpResponse(200, "sin llave")
+                else -> HttpResponse(
+                    401,
+                    """{"success":false,"message":"Unauthorized dn 5512345678"}""",
+                    mapOf("WWW-Authenticate" to "Bearer")
+                )
+            }
+        }
+        val report = BaitClient(http).diagnose("5512345678")
+        assertTrue(report, report.contains("Bundle: main-XYZ.js"))
+        assertTrue(report, report.contains("Llave: respaldo 57bfb2…"))
+        assertTrue(report, report.contains("HTTP 401"))
+        assertTrue(report, report.contains("WWW-Authenticate: Bearer"))
+        assertTrue(report, report.contains("••••5678"))
+        assertFalse(report, report.contains("5512345678"))
+    }
 }
+

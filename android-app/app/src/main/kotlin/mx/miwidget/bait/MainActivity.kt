@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -42,6 +43,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.glance.appwidget.updateAll
@@ -84,6 +86,7 @@ private fun SetupScreen() {
     var input by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf(cache.lastError()?.let { "Última actualización fallida: $it" }) }
+    var diagnostic by remember { mutableStateOf<String?>(null) }
 
     // Valida el número contra /get/consumption antes de guardarlo (como validateBaitPhone en iOS)
     fun fetch(phone: String, persist: Boolean) {
@@ -174,6 +177,35 @@ private fun SetupScreen() {
                     scope.launch { BaitWidget().updateAll(context) }
                 }
             ) { Text("Cambiar o borrar número") }
+            TextButton(
+                enabled = !busy,
+                onClick = {
+                    scope.launch {
+                        busy = true
+                        diagnostic = "Revisando conexión con mibait.com…"
+                        diagnostic = try {
+                            withContext(Dispatchers.IO) { BaitClient().diagnose(phone) }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            "Error inesperado: ${e.message}"
+                        } finally {
+                            busy = false
+                        }
+                    }
+                }
+            ) { Text("Diagnóstico de conexión") }
+            diagnostic?.let { report ->
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    SelectionContainer {
+                        Text(
+                            report,
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+            }
         }
 
         message?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.secondary) }

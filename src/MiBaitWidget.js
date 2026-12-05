@@ -197,12 +197,15 @@ async function fetchServiceKey() {
 
   try {
     const html = await requestText("https://mibait.com");
-    const mainJsMatch = html.match(/src="(main\.[a-f0-9]+\.js)"/);
+    // Acepta main.<hash>.js (Angular/webpack) y main-<HASH>.js (Angular 17+/esbuild)
+    const mainJsMatch = html.match(/src="([^"]*main[.-][A-Za-z0-9_-]+\.js)"/);
     if (mainJsMatch) {
-      const jsContent = await requestText(`https://mibait.com/${mainJsMatch[1]}`);
-      const keyMatch = jsContent.match(/xOrdService:"([a-f0-9]{32})"/);
+      const bundle = mainJsMatch[1];
+      const bundleUrl = bundle.startsWith("http") ? bundle : `https://mibait.com/${bundle.replace(/^\//, "")}`;
+      const jsContent = await requestText(bundleUrl);
+      const keyMatch = jsContent.match(/xOrdService\s*:\s*["']([a-fA-F0-9]{32})["']/);
       if (keyMatch) {
-        return keyMatch[1];
+        return keyMatch[1].toLowerCase();
       }
     }
   } catch (error) {
