@@ -177,38 +177,43 @@ private fun SetupScreen() {
                     scope.launch { BaitWidget().updateAll(context) }
                 }
             ) { Text("Cambiar o borrar número") }
-            TextButton(
-                enabled = !busy,
-                onClick = {
-                    scope.launch {
-                        busy = true
-                        diagnostic = "Revisando conexión con mibait.com…"
-                        diagnostic = try {
-                            withContext(Dispatchers.IO) { BaitClient().diagnose(phone) }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            "Error inesperado: ${e.message}"
-                        } finally {
-                            busy = false
-                        }
-                    }
-                }
-            ) { Text("Diagnóstico de conexión") }
-            diagnostic?.let { report ->
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    SelectionContainer {
-                        Text(
-                            report,
-                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                            modifier = Modifier.padding(12.dp)
-                        )
-                    }
-                }
-            }
         }
 
         message?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.secondary) }
+
+        // Disponible también sin número guardado: si Bait rechaza la validación, el número nunca se guarda
+        TextButton(
+            enabled = !busy,
+            onClick = {
+                val target = savedPhone ?: BaitClient.normalizePhone(input)
+                if (target == null) {
+                    message = "Escribe un número Bait válido a 10 dígitos para el diagnóstico."
+                } else scope.launch {
+                    busy = true
+                    diagnostic = "Revisando conexión con mibait.com…"
+                    diagnostic = try {
+                        withContext(Dispatchers.IO) { BaitClient().diagnose(target) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        "Error inesperado: ${e.message}"
+                    } finally {
+                        busy = false
+                    }
+                }
+            }
+        ) { Text("Diagnóstico de conexión") }
+        diagnostic?.let { report ->
+            Card(modifier = Modifier.fillMaxWidth()) {
+                SelectionContainer {
+                    Text(
+                        report,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            }
+        }
 
         var widgetStyle by remember { mutableStateOf(WidgetStyle.load(context)) }
         Text("Estilo del widget", style = MaterialTheme.typography.titleSmall)
