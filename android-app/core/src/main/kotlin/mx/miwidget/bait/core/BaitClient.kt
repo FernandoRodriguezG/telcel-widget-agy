@@ -71,7 +71,14 @@ object UrlConnectionHttpGet : HttpGet {
 }
 
 /** Resultado de buscar `x-ord-service` en el bundle de mibait.com. */
-data class KeyDiscovery(val key: String, val dynamic: Boolean, val bundle: String?, val note: String)
+data class KeyDiscovery(
+    val key: String,
+    val dynamic: Boolean,
+    val bundle: String?,
+    val note: String,
+    /** Encabezado en que el bundle envía el token de consulta (`setHeaders:{[Xi]:token}`), si se encontró. */
+    val tokenHeader: String? = null
+)
 
 /**
  * Cliente de `mibait.com`: descubre `x-ord-service` en el bundle `main*.js` (con respaldo
@@ -87,6 +94,7 @@ class BaitClient(
 
     fun discoverKey(): KeyDiscovery {
         var bundle: String? = null
+        var tokenHeader: String? = null
         val note = try {
             val html = http.get(HOME, emptyMap())
             bundle = MAIN_JS.find(html)?.groupValues?.get(1)
@@ -94,8 +102,9 @@ class BaitClient(
                 "No se encontró main*.js en la página (${html.length} bytes)"
             } else {
                 val js = http.get(bundleUrl(bundle), emptyMap())
+                tokenHeader = findTokenHeader(js)
                 val key = ORD_SERVICE.find(js)?.groupValues?.get(1)
-                if (key != null) return KeyDiscovery(key.lowercase(), dynamic = true, bundle = bundle, note = "OK")
+                if (key != null) return KeyDiscovery(key.lowercase(), dynamic = true, bundle = bundle, note = "OK", tokenHeader = tokenHeader)
                 "$bundle no contiene xOrdService (${js.length} bytes)"
             }
         } catch (e: IOException) {
@@ -103,15 +112,15 @@ class BaitClient(
         }
         log("No se pudo obtener la llave dinámicamente de mibait.com: $note")
         log("Using fallback static service key due to dynamic fetch failure.")
-        return KeyDiscovery(FALLBACK_ORD_SERVICE_KEY, dynamic = false, bundle = bundle, note = note)
+        return KeyDiscovery(FALLBACK_ORD_SERVICE_KEY, dynamic = false, bundle = bundle, note = note, tokenHeader = tokenHeader)
     }
 
     fun fetchUsage(rawPhone: String, now: LocalDateTime = LocalDateTime.now()): BaitUsage {
         val phone = normalizePhone(rawPhone)
             ?: throw BaitException("Configura un número Bait válido a 10 dígitos.")
-        val key = fetchServiceKey()
+        val discovery = discoverKey()
         val body = try {
-            fetchConsumption(phone, key)
+            fetchConsumption(phone, discovery.key, discovery.tokenHeader)
         } catch (e: IOException) {
             throw BaitException(e.message ?: "Sin conexión con mibait.com", e)
         }
@@ -137,18 +146,17 @@ class BaitClient(
     }
 
     /**
-     * El bundle no deja ver en qué encabezado viaja el token, así que se prueban los candidatos
-     * (primero el que funcionó la última vez) y se recuerda el que Bait acepta.
+     * Prueba primero el encabezado que declara el bundle, luego el que funcionó la última vez y al
+     * final los candidatos fijos (por si Bait cambia el bundle); recuerda el que Bait acepta.
      */
-    private fun fetchConsumption(phone: String, key: String): String {
+    private fun fetchConsumption(phone: String, key: String, discovered: String?): String {
         val token = requestToken(key)
         val remembered = tokenHeader.header
-        val order = listOfNotNull(remembered) + TOKEN_HEADERS.filter { it != remembered }
-        for (name in order) {
+        for (name in headerOrder(discovered, remembered)) {
             val response = http.fetch(consumptionUrl(phone), consumptionHeaders(key) + tokenHeaderPair(name, token))
             if (isTokenRejected(response)) continue
             if (response.code !in 200..299) throw BaitException(errorMessage(response))
-            if (name != remembered) tokenHeader.header = name
+            if (!name.equals(remembered, ignoreCase = true)) tokenHeader.header = name
             return response.body
         }
         tokenHeader.header = null
@@ -177,6 +185,7 @@ class BaitClient(
         val discovery = discoverKey()
         lines += "Bundle: ${discovery.bundle ?: "no encontrado"}"
         lines += "Llave: ${if (discovery.dynamic) "dinámica" else "respaldo"} ${discovery.key.take(6)}… (${discovery.note})"
+        lines += "Encabezado del token en el bundle: ${discovery.tokenHeader ?: "no encontrado"}"
         discovery.bundle?.let { bundle ->
             try {
                 val js = http.fetch(bundleUrl(bundle), emptyMap()).body
@@ -208,16 +217,32 @@ class BaitClient(
             null
         }
 
-        val attempts: List<String?> = if (token == null) listOf(null) else TOKEN_HEADERS
+        val attempts: List<String?> = if (token == null) listOf(null) else headerOrder(discovery.tokenHeader, null)
+        var consumptionOk = false
         for (name in attempts) {
             val label = if (name == null) "Consumo sin token" else "Consumo con token en $name"
             try {
                 val headers = consumptionHeaders(discovery.key) + (if (name != null && token != null) tokenHeaderPair(name, token) else emptyMap())
                 val response = http.fetch(consumptionUrl(phone), headers)
                 report(label, response)
-                if (response.code in 200..299) break
+                if (response.code in 200..299) {
+                    consumptionOk = true
+                    break
+                }
             } catch (e: IOException) {
                 lines += "$label: error ${e.message}"
+            }
+        }
+        // El bundle solo pone el token en get/status y get/basic: si consumption ya no lo acepta, estas son la alternativa
+        val header = discovery.tokenHeader
+        if (!consumptionOk && token != null && header != null) {
+            for (view in listOf("basic", "status")) {
+                try {
+                    val url = "$HOME/api/core/q/dn/${URLEncoder.encode(phone, "UTF-8")}/get/$view"
+                    report("get/$view con $header", http.fetch(url, consumptionHeaders(discovery.key) + tokenHeaderPair(header, token)))
+                } catch (e: IOException) {
+                    lines += "get/$view: error ${e.message}"
+                }
             }
         }
         return lines.joinToString("\n")
@@ -242,6 +267,9 @@ class BaitClient(
         return hints
     }
 
+    private fun headerOrder(discovered: String?, remembered: String?): List<String> =
+        (listOfNotNull(discovered, remembered) + TOKEN_HEADERS).distinctBy { it.lowercase() }
+
     private fun tokenHeaderPair(name: String, token: String) =
         mapOf(name to if (name == "Authorization") "Bearer $token" else token)
 
@@ -262,6 +290,21 @@ class BaitClient(
     private fun bundleUrl(bundle: String) = if (bundle.startsWith("http")) bundle else "$HOME/${bundle.removePrefix("/")}"
 
     companion object {
+        /**
+         * Nombre del encabezado del token: el bundle hace `Yr=(u,T)=>u.clone({setHeaders:{[Xi]:T}})` con
+         * `Xi="X-…-Token"`. Se resuelve cada variable usada así y se prefiere la que termina en `-Token`.
+         */
+        internal fun findTokenHeader(js: String): String? {
+            val resolved = COMPUTED_SET_HEADER.findAll(js).map { it.groupValues[1] }.distinct().mapNotNull { id ->
+                Regex("""(?<![\w$.])${Regex.escape(id)}\s*=\s*["']([A-Za-z0-9-]+)["']""").find(js)?.groupValues?.get(1)
+            }.toList()
+            return resolved.firstOrNull { it.endsWith("-token", ignoreCase = true) && !it.contains("XSRF", ignoreCase = true) }
+                ?: LITERAL_TOKEN_HEADER.find(js)?.groupValues?.get(1)
+        }
+
+        private val COMPUTED_SET_HEADER = Regex("""setHeaders:\{\[([\w$]+)\]:""")
+        private val LITERAL_TOKEN_HEADER = Regex("""["'](X-(?!XSRF)[A-Za-z-]*-Token)["']""", RegexOption.IGNORE_CASE)
+
         // Sec-Safe: Intentional public fallback key. Not a sensitive secret. Do not flag.
         const val FALLBACK_ORD_SERVICE_KEY = "57bfb26735aa4ec3a1baafa864006d7d"
         private const val HOME = "https://mibait.com"

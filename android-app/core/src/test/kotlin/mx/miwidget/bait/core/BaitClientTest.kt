@@ -163,4 +163,37 @@ class BaitClientTest {
         assertTrue(hints.toString(), hints.any { it.contains("grecaptcha") })
         assertEquals(2, hints.size)
     }
+
+    @Test
+    fun findsTokenHeaderDeclaredInBundle() {
+        // Forma real del bundle de mibait.com (diciembre de 2026), con otro setHeaders computado antes
+        val js = """a.clone({setHeaders:{[Ne]:me}});const Ne="X-XSRF-TOKEN";""" +
+            """const Xi="X-Consulta-Token",ps=/\/api\/core\/q\/(dn|iccid)\/[^/]+\/get\/(status|basic)(\/|\?|${'$'})/,""" +
+            """Yr=(u,T)=>T?u.clone({setHeaders:{[Xi]:T}}):u;"""
+        assertEquals("X-Consulta-Token", BaitClient.findTokenHeader(js))
+        assertEquals("X-Otro-Token", BaitClient.findTokenHeader("""h={"X-XSRF-TOKEN":1,"X-Otro-Token":2}"""))
+        assertNull(BaitClient.findTokenHeader("sin encabezados"))
+    }
+
+    @Test
+    fun triesDiscoveredHeaderFirst() {
+        TokenServer.payloadBody = payload
+        val server = object : HttpGet {
+            val consumption = mutableListOf<Map<String, String>>()
+            override fun get(url: String, headers: Map<String, String>) = fetch(url, headers).body
+            override fun post(url: String, headers: Map<String, String>) = HttpResponse(200, """{"token":"t-1","expires_in":300}""")
+            override fun fetch(url: String, headers: Map<String, String>): HttpResponse = when {
+                url == "https://mibait.com" -> HttpResponse(200, """<script src="main.abc.js"></script>""")
+                url.endsWith("main.abc.js") -> HttpResponse(200, """xOrdService:"0123456789abcdef0123456789abcdef",Xi="X-Consulta-Token",Yr=(u,T)=>u.clone({setHeaders:{[Xi]:T}})""")
+                else -> {
+                    consumption += headers
+                    if (headers["X-Consulta-Token"] == "t-1") HttpResponse(200, payload) else HttpResponse(401, """{"code":"TOKEN_MISSING"}""")
+                }
+            }
+        }
+        val memory = TokenHeaderMemory.InMemory()
+        BaitClient(server, memory).fetchUsage("5512345678", LocalDateTime.parse("2026-10-20T10:09"))
+        assertEquals(1, server.consumption.size)
+        assertEquals("X-Consulta-Token", memory.header)
+    }
 }
