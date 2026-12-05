@@ -156,10 +156,10 @@ class BaitClientTest {
 
     @Test
     fun bundleHintsFindTokenHeaderNearConsumption() {
-        val js = "x".repeat(500) + """intercept(e,n){return n.handle(e.clone({setHeaders:{"x-query-token":this.token}}))}""" +
+        val js = "x".repeat(500) + """parse(e){return e.data.BestEffort.resume.unused}""" +
             "y".repeat(500) + """grecaptcha.execute("site",{action:"consumo"})"""
         val hints = BaitClient().bundleHints(js)
-        assertTrue(hints.toString(), hints.any { it.contains("x-query-token") && it.contains("setHeaders") })
+        assertTrue(hints.toString(), hints.any { it.contains("resume.unused") })
         assertTrue(hints.toString(), hints.any { it.contains("grecaptcha") })
         assertEquals(2, hints.size)
     }

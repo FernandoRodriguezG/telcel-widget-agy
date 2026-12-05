@@ -189,7 +189,7 @@ class BaitClient(
         discovery.bundle?.let { bundle ->
             try {
                 val js = http.fetch(bundleUrl(bundle), emptyMap()).body
-                val hints = bundleHints(js)
+                val hints = bundleHints(js, radius = 220)
                 lines += "Pistas en el bundle (${hints.size}):"
                 hints.forEach { lines += "  … $it …" }
             } catch (e: IOException) {
@@ -197,7 +197,7 @@ class BaitClient(
             }
         }
 
-        fun report(label: String, response: HttpResponse, body: String = response.body.take(300)) {
+        fun report(label: String, response: HttpResponse, limit: Int = 300, body: String = response.body.take(limit)) {
             lines += "$label: HTTP ${response.code}"
             response.headers.filterKeys { it.lowercase() in INTERESTING_HEADERS }
                 .forEach { (name, value) -> lines += "  $name: $value" }
@@ -209,7 +209,7 @@ class BaitClient(
             val json = runCatching { JSONObject(response.body) }.getOrNull()
             val value = json?.optString("token").orEmpty()
             // Nunca se imprime el token completo
-            report("Token", response, if (value.isEmpty()) response.body.take(300)
+            report("Token", response, body = if (value.isEmpty()) response.body.take(300)
                 else "token ${value.take(6)}… (${value.length} caracteres), expires_in ${json?.opt("expires_in")}")
             value.ifEmpty { null }
         } catch (e: IOException) {
@@ -236,12 +236,27 @@ class BaitClient(
         // El bundle solo pone el token en get/status y get/basic: si consumption ya no lo acepta, estas son la alternativa
         val header = discovery.tokenHeader
         if (!consumptionOk && token != null && header != null) {
-            for (view in listOf("basic", "status")) {
+            val base = "$HOME/api/core/q/dn/${URLEncoder.encode(phone, "UTF-8")}/get"
+            val headers = consumptionHeaders(discovery.key) + tokenHeaderPair(header, token)
+            var profile = "mbb"
+            try {
+                val basic = http.fetch("$base/basic", headers)
+                report("get/basic", basic)
+                runCatching { JSONObject(basic.body).getJSONObject("data").optString("profile") }.getOrNull()
+                    ?.takeIf { it.isNotEmpty() }?.let { profile = it }
+            } catch (e: IOException) {
+                lines += "get/basic: error ${e.message}"
+            }
+            // checkProfile() del bundle: profile como parámetro y, opcionalmente, extra: sub-profile
+            val variants = listOf(
+                "get/status?profile=$profile" to headers,
+                "get/status?profile=$profile + extra" to headers + ("extra" to "sub-profile")
+            )
+            for ((label, h) in variants) {
                 try {
-                    val url = "$HOME/api/core/q/dn/${URLEncoder.encode(phone, "UTF-8")}/get/$view"
-                    report("get/$view con $header", http.fetch(url, consumptionHeaders(discovery.key) + tokenHeaderPair(header, token)))
+                    report(label, http.fetch("$base/status?profile=${URLEncoder.encode(profile, "UTF-8")}", h), limit = 1500)
                 } catch (e: IOException) {
-                    lines += "get/$view: error ${e.message}"
+                    lines += "$label: error ${e.message}"
                 }
             }
         }
@@ -315,11 +330,11 @@ class BaitClient(
         private val SCRIPT_SRC = Regex("""<script[^>]+src="([^"]+)"""")
         // En orden de prioridad: la consulta y su llave primero, luego captchas y tokens
         private val HINT_PATTERNS = listOf(
-            Regex("api/core/token"),
-            Regex("requestToken|getToken\\(|expiresAt"),
-            Regex("setHeaders"),
-            Regex("consumption", RegexOption.IGNORE_CASE),
-            Regex("TOKEN_MISSING|token de consulta", RegexOption.IGNORE_CASE),
+            // Dónde procesa la página el consumo (campos de /get/consumption) y cómo pide status
+            Regex("BestEffort|Throttling|offers_detail"),
+            Regex("checkProfile|\"status\"===|view:"),
+            Regex("/get/\\$\\{|/get/\""),
+            Regex("consumo", RegexOption.IGNORE_CASE),
             Regex("recaptcha|grecaptcha|hcaptcha|turnstile", RegexOption.IGNORE_CASE)
         )
         /** Encabezados candidatos para el token de consulta, del más probable al menos. */
