@@ -2,6 +2,7 @@ package mx.miwidget.bait
 
 import android.appwidget.AppWidgetManager
 import android.content.ComponentName
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -213,6 +214,14 @@ private fun SetupScreen() {
                     )
                 }
             }
+            // El reporte puede ser largo: compartirlo como texto evita varias capturas
+            OutlinedButton(
+                onClick = {
+                    val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, report)
+                    context.startActivity(Intent.createChooser(send, "Compartir diagnóstico"))
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("Compartir reporte") }
         }
 
         var widgetStyle by remember { mutableStateOf(WidgetStyle.load(context)) }

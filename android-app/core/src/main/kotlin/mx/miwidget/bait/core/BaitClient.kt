@@ -120,6 +120,16 @@ class BaitClient(
         val discovery = discoverKey()
         lines += "Bundle: ${discovery.bundle ?: "no encontrado"}"
         lines += "Llave: ${if (discovery.dynamic) "dinámica" else "respaldo"} ${discovery.key.take(6)}… (${discovery.note})"
+        discovery.bundle?.let { bundle ->
+            try {
+                val js = http.fetch(bundleUrl(bundle), emptyMap()).body
+                val hints = bundleHints(js)
+                lines += "Pistas en el bundle (${hints.size}):"
+                hints.forEach { lines += "  … $it …" }
+            } catch (e: IOException) {
+                lines += "Pistas en el bundle: error ${e.message}"
+            }
+        }
 
         val keys = buildList {
             add(discovery.key)
@@ -139,6 +149,25 @@ class BaitClient(
         return lines.joinToString("\n")
     }
 
+    /**
+     * Fragmentos del bundle alrededor de la consulta de consumo, de `x-ord-service` y de cualquier
+     * token o captcha: muestran qué encabezado nuevo exige la API cuando responde `TOKEN_MISSING`.
+     */
+    internal fun bundleHints(js: String, max: Int = 14, radius: Int = 160): List<String> {
+        val taken = mutableListOf<IntRange>()
+        val hints = mutableListOf<String>()
+        for (pattern in HINT_PATTERNS) {
+            for (match in pattern.findAll(js)) {
+                if (hints.size >= max) return hints
+                val range = (match.range.first - radius).coerceAtLeast(0)..(match.range.last + radius).coerceAtMost(js.length - 1)
+                if (taken.any { it.first <= match.range.first && match.range.last <= it.last }) continue
+                taken += range
+                hints += js.substring(range.first, range.last + 1).replace(Regex("\\s+"), " ")
+            }
+        }
+        return hints
+    }
+
     private fun consumptionUrl(phone: String) =
         "$HOME/api/core/q/dn/${URLEncoder.encode(phone, "UTF-8")}/get/consumption"
 
@@ -155,6 +184,15 @@ class BaitClient(
         private val MAIN_JS = Regex("""src="([^"]*main[.-][A-Za-z0-9_-]+\.js)"""")
         private val ORD_SERVICE = Regex("""xOrdService\s*:\s*["']([a-fA-F0-9]{32})["']""")
         private val SCRIPT_SRC = Regex("""<script[^>]+src="([^"]+)"""")
+        // En orden de prioridad: la consulta y su llave primero, luego captchas y tokens
+        private val HINT_PATTERNS = listOf(
+            Regex("get/consumption"),
+            Regex("xOrdService"),
+            Regex("x-ord-service", RegexOption.IGNORE_CASE),
+            Regex("TOKEN_MISSING|token de consulta", RegexOption.IGNORE_CASE),
+            Regex("recaptcha|grecaptcha|hcaptcha|turnstile", RegexOption.IGNORE_CASE),
+            Regex("[\"'][A-Za-z-]*[Tt]oken[A-Za-z-]*[\"']\\s*[:,]")
+        )
         private val INTERESTING_HEADERS = setOf("www-authenticate", "content-type", "server", "x-ord-error")
 
         /** Deja solo los últimos 10 dígitos (acepta +52, espacios, guiones). */

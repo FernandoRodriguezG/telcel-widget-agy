@@ -96,5 +96,14 @@ class BaitClientTest {
         assertTrue(report, report.contains("••••5678"))
         assertFalse(report, report.contains("5512345678"))
     }
-}
 
+    @Test
+    fun bundleHintsFindTokenHeaderNearConsumption() {
+        val js = "x".repeat(500) + """get(`/api/core/q/dn/${'$'}{dn}/get/consumption`,{headers:{"x-ord-service":e.xOrdService,"x-query-token":t}})""" +
+            "y".repeat(500) + """grecaptcha.execute("site",{action:"consumo"})"""
+        val hints = BaitClient().bundleHints(js)
+        assertTrue(hints.toString(), hints.any { it.contains("x-query-token") && it.contains("get/consumption") })
+        assertTrue(hints.toString(), hints.any { it.contains("grecaptcha") })
+        assertEquals(2, hints.size)
+    }
+}
