@@ -23,6 +23,7 @@ class BaitClientTest {
             when {
                 url == "https://mibait.com" -> """<script src="main.abc123.js" type="module"></script>"""
                 url == "https://mibait.com/main.abc123.js" -> """x={xOrdService:"0123456789abcdef0123456789abcdef"}"""
+                url == "https://mibait.com/api/core/token" -> """{"token":"tok123","expires_in":300}"""
                 else -> payload
             }
         }
@@ -31,13 +32,69 @@ class BaitClientTest {
         val (url, headers) = seen.last()
         assertEquals("https://mibait.com/api/core/q/dn/5512345678/get/consumption", url)
         assertEquals("0123456789abcdef0123456789abcdef", headers["x-ord-service"])
+        assertEquals("tok123", headers[BaitClient.TOKEN_HEADERS.first()])
+        assertEquals("0123456789abcdef0123456789abcdef", seen.single { it.first.endsWith("/api/core/token") }.second["x-ord-service"])
+    }
+
+    /** Simula a Bait aceptando el token solo en [accepted]; cuenta las consultas de consumo. */
+    private class TokenServer(private val accepted: String, private val value: String) : HttpGet {
+        var consumptionCalls = 0
+        override fun get(url: String, headers: Map<String, String>) = fetch(url, headers).body
+        override fun post(url: String, headers: Map<String, String>) =
+            HttpResponse(200, """{"token":"t-1","expires_in":300}""")
+        override fun fetch(url: String, headers: Map<String, String>): HttpResponse = when {
+            url == "https://mibait.com" -> HttpResponse(200, "<html></html>")
+            else -> {
+                consumptionCalls++
+                if (headers[accepted] == value) HttpResponse(200, payloadBody)
+                else HttpResponse(401, """{"success":false,"code":"TOKEN_MISSING","mensaje":"El token de consulta es obligatorio."}""")
+            }
+        }
+        companion object { lateinit var payloadBody: String }
+    }
+
+    @Test
+    fun findsAndRemembersTokenHeader() {
+        TokenServer.payloadBody = payload
+        val memory = TokenHeaderMemory.InMemory()
+        val server = TokenServer("Authorization", "Bearer t-1")
+        BaitClient(server, memory).fetchUsage("5512345678", LocalDateTime.parse("2026-10-20T10:09"))
+        assertEquals("Authorization", memory.header)
+        assertEquals(2, server.consumptionCalls)
+
+        server.consumptionCalls = 0
+        BaitClient(server, memory).fetchUsage("5512345678", LocalDateTime.parse("2026-10-20T10:09"))
+        assertEquals(1, server.consumptionCalls)
+    }
+
+    @Test
+    fun rejectedTokenOnEveryHeaderIsReported() {
+        val memory = TokenHeaderMemory.InMemory().apply { header = "token" }
+        val e = assertThrows(BaitException::class.java) {
+            BaitClient(TokenServer("x-otro", "t-1"), memory).fetchUsage("5512345678")
+        }
+        assertTrue(e.message, e.message!!.contains("TOKEN_MISSING"))
+        assertNull(memory.header)
+    }
+
+    @Test
+    fun serverErrorMessageIsShown() {
+        val http = object : HttpGet {
+            override fun get(url: String, headers: Map<String, String>) = fetch(url, headers).body
+            override fun post(url: String, headers: Map<String, String>) = HttpResponse(200, """{"token":"t"}""")
+            override fun fetch(url: String, headers: Map<String, String>) =
+                if (url == "https://mibait.com") HttpResponse(200, "")
+                else HttpResponse(429, """{"success":false,"mensaje":"Has excedido el número de consultas permitidas."}""")
+        }
+        val e = assertThrows(BaitException::class.java) { BaitClient(http).fetchUsage("5512345678") }
+        assertEquals("Mi Bait: Has excedido el número de consultas permitidas. (HTTP 429)", e.message)
     }
 
     @Test
     fun fallsBackToStaticKeyWhenDiscoveryFails() {
         val logs = mutableListOf<String>()
         val http = HttpGet { url, _ -> if (url.contains("/api/")) payload else throw IOException("offline") }
-        assertEquals(BaitClient.FALLBACK_ORD_SERVICE_KEY, BaitClient(http) { logs += it }.fetchServiceKey())
+        assertEquals(BaitClient.FALLBACK_ORD_SERVICE_KEY, BaitClient(http, log = { logs += it }).fetchServiceKey())
         assertEquals(2, logs.size)
     }
 
@@ -99,10 +156,10 @@ class BaitClientTest {
 
     @Test
     fun bundleHintsFindTokenHeaderNearConsumption() {
-        val js = "x".repeat(500) + """get(`/api/core/q/dn/${'$'}{dn}/get/consumption`,{headers:{"x-ord-service":e.xOrdService,"x-query-token":t}})""" +
+        val js = "x".repeat(500) + """intercept(e,n){return n.handle(e.clone({setHeaders:{"x-query-token":this.token}}))}""" +
             "y".repeat(500) + """grecaptcha.execute("site",{action:"consumo"})"""
         val hints = BaitClient().bundleHints(js)
-        assertTrue(hints.toString(), hints.any { it.contains("x-query-token") && it.contains("get/consumption") })
+        assertTrue(hints.toString(), hints.any { it.contains("x-query-token") && it.contains("setHeaders") })
         assertTrue(hints.toString(), hints.any { it.contains("grecaptcha") })
         assertEquals(2, hints.size)
     }

@@ -19,6 +19,19 @@ fun interface HttpGet {
     /** Respuesta completa sin lanzar por código de estado. */
     @Throws(IOException::class)
     fun fetch(url: String, headers: Map<String, String>): HttpResponse = HttpResponse(200, get(url, headers))
+
+    /** POST sin cuerpo; por omisión delega en [get] para que los dobles de prueba en lambda sigan sirviendo. */
+    @Throws(IOException::class)
+    fun post(url: String, headers: Map<String, String>): HttpResponse = HttpResponse(200, get(url, headers))
+}
+
+/** Recuerda en qué encabezado acepta Bait el token de consulta, para no volver a probar los demás. */
+interface TokenHeaderMemory {
+    var header: String?
+
+    class InMemory : TokenHeaderMemory {
+        override var header: String? = null
+    }
 }
 
 object UrlConnectionHttpGet : HttpGet {
@@ -28,12 +41,22 @@ object UrlConnectionHttpGet : HttpGet {
         return response.body
     }
 
-    override fun fetch(url: String, headers: Map<String, String>): HttpResponse {
+    override fun fetch(url: String, headers: Map<String, String>): HttpResponse = request("GET", url, headers)
+
+    override fun post(url: String, headers: Map<String, String>): HttpResponse = request("POST", url, headers)
+
+    private fun request(method: String, url: String, headers: Map<String, String>): HttpResponse {
         val conn = URI(url).toURL().openConnection() as HttpURLConnection
         try {
             conn.connectTimeout = 15_000
             conn.readTimeout = 20_000
+            conn.requestMethod = method
             headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+            if (method == "POST") {
+                conn.doOutput = true
+                conn.setFixedLengthStreamingMode(0)
+                conn.outputStream.close()
+            }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val body = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
@@ -52,10 +75,12 @@ data class KeyDiscovery(val key: String, val dynamic: Boolean, val bundle: Strin
 
 /**
  * Cliente de `mibait.com`: descubre `x-ord-service` en el bundle `main*.js` (con respaldo
- * estático, igual que `fetchServiceKey` en src/MiBaitWidget.js) y consulta el consumo por MSISDN.
+ * estático, igual que `fetchServiceKey` en src/MiBaitWidget.js), pide el token de consulta a
+ * `POST /api/core/token` (obligatorio desde diciembre de 2026) y consulta el consumo por MSISDN.
  */
 class BaitClient(
     private val http: HttpGet = UrlConnectionHttpGet,
+    private val tokenHeader: TokenHeaderMemory = TokenHeaderMemory.InMemory(),
     private val log: (String) -> Unit = {}
 ) {
     fun fetchServiceKey(): String = discoverKey().key
@@ -86,7 +111,7 @@ class BaitClient(
             ?: throw BaitException("Configura un número Bait válido a 10 dígitos.")
         val key = fetchServiceKey()
         val body = try {
-            http.get(consumptionUrl(phone), consumptionHeaders(key))
+            fetchConsumption(phone, key)
         } catch (e: IOException) {
             throw BaitException(e.message ?: "Sin conexión con mibait.com", e)
         }
@@ -96,6 +121,38 @@ class BaitClient(
             throw BaitException("Respuesta de Mi Bait no válida", e)
         }
         return BaitParser.parse(json, now)
+    }
+
+    /** `POST /api/core/token` → `{ token, expires_in }`, como `requestToken()` en el bundle de mibait.com. */
+    @Throws(IOException::class)
+    fun requestToken(key: String): String {
+        val response = http.post("$HOME/api/core/token", mapOf("Accept" to "application/json", "x-ord-service" to key))
+        if (response.code !in 200..299) throw BaitException("No se pudo obtener el token de consulta de Mi Bait (HTTP ${response.code})")
+        val token = try {
+            JSONObject(response.body).optString("token")
+        } catch (e: org.json.JSONException) {
+            ""
+        }
+        return token.ifEmpty { throw BaitException("Mi Bait no entregó el token de consulta") }
+    }
+
+    /**
+     * El bundle no deja ver en qué encabezado viaja el token, así que se prueban los candidatos
+     * (primero el que funcionó la última vez) y se recuerda el que Bait acepta.
+     */
+    private fun fetchConsumption(phone: String, key: String): String {
+        val token = requestToken(key)
+        val remembered = tokenHeader.header
+        val order = listOfNotNull(remembered) + TOKEN_HEADERS.filter { it != remembered }
+        for (name in order) {
+            val response = http.fetch(consumptionUrl(phone), consumptionHeaders(key) + tokenHeaderPair(name, token))
+            if (isTokenRejected(response)) continue
+            if (response.code !in 200..299) throw BaitException(errorMessage(response))
+            if (name != remembered) tokenHeader.header = name
+            return response.body
+        }
+        tokenHeader.header = null
+        throw BaitException("Mi Bait rechazó el token de consulta (TOKEN_MISSING)")
     }
 
     /**
@@ -131,19 +188,36 @@ class BaitClient(
             }
         }
 
-        val keys = buildList {
-            add(discovery.key)
-            if (discovery.key != FALLBACK_ORD_SERVICE_KEY) add(FALLBACK_ORD_SERVICE_KEY)
+        fun report(label: String, response: HttpResponse, body: String = response.body.take(300)) {
+            lines += "$label: HTTP ${response.code}"
+            response.headers.filterKeys { it.lowercase() in INTERESTING_HEADERS }
+                .forEach { (name, value) -> lines += "  $name: $value" }
+            lines += "  Respuesta: ${mask(body).ifEmpty { "(vacía)" }}"
         }
-        for (key in keys) {
+
+        val token = try {
+            val response = http.post("$HOME/api/core/token", mapOf("Accept" to "application/json", "x-ord-service" to discovery.key))
+            val json = runCatching { JSONObject(response.body) }.getOrNull()
+            val value = json?.optString("token").orEmpty()
+            // Nunca se imprime el token completo
+            report("Token", response, if (value.isEmpty()) response.body.take(300)
+                else "token ${value.take(6)}… (${value.length} caracteres), expires_in ${json?.opt("expires_in")}")
+            value.ifEmpty { null }
+        } catch (e: IOException) {
+            lines += "Token: error ${e.message}"
+            null
+        }
+
+        val attempts: List<String?> = if (token == null) listOf(null) else TOKEN_HEADERS
+        for (name in attempts) {
+            val label = if (name == null) "Consumo sin token" else "Consumo con token en $name"
             try {
-                val response = http.fetch(consumptionUrl(phone), consumptionHeaders(key))
-                lines += "Consumo con ${key.take(6)}…: HTTP ${response.code}"
-                response.headers.filterKeys { it.lowercase() in INTERESTING_HEADERS }
-                    .forEach { (name, value) -> lines += "  $name: $value" }
-                lines += "  Respuesta: ${mask(response.body.take(300)).ifEmpty { "(vacía)" }}"
+                val headers = consumptionHeaders(discovery.key) + (if (name != null && token != null) tokenHeaderPair(name, token) else emptyMap())
+                val response = http.fetch(consumptionUrl(phone), headers)
+                report(label, response)
+                if (response.code in 200..299) break
             } catch (e: IOException) {
-                lines += "Consumo con ${key.take(6)}…: error ${e.message}"
+                lines += "$label: error ${e.message}"
             }
         }
         return lines.joinToString("\n")
@@ -168,6 +242,18 @@ class BaitClient(
         return hints
     }
 
+    private fun tokenHeaderPair(name: String, token: String) =
+        mapOf(name to if (name == "Authorization") "Bearer $token" else token)
+
+    private fun isTokenRejected(response: HttpResponse) =
+        response.code == 401 && response.body.contains("TOKEN_", ignoreCase = true)
+
+    private fun errorMessage(response: HttpResponse): String {
+        val json = runCatching { JSONObject(response.body) }.getOrNull()
+        val detail = json?.optString("mensaje")?.ifEmpty { null } ?: json?.optString("message")?.ifEmpty { null }
+        return if (detail != null) "Mi Bait: $detail (HTTP ${response.code})" else "Error en la solicitud: código de estado ${response.code}"
+    }
+
     private fun consumptionUrl(phone: String) =
         "$HOME/api/core/q/dn/${URLEncoder.encode(phone, "UTF-8")}/get/consumption"
 
@@ -186,13 +272,15 @@ class BaitClient(
         private val SCRIPT_SRC = Regex("""<script[^>]+src="([^"]+)"""")
         // En orden de prioridad: la consulta y su llave primero, luego captchas y tokens
         private val HINT_PATTERNS = listOf(
-            Regex("get/consumption"),
-            Regex("xOrdService"),
-            Regex("x-ord-service", RegexOption.IGNORE_CASE),
+            Regex("api/core/token"),
+            Regex("requestToken|getToken\\(|expiresAt"),
+            Regex("setHeaders"),
+            Regex("consumption", RegexOption.IGNORE_CASE),
             Regex("TOKEN_MISSING|token de consulta", RegexOption.IGNORE_CASE),
-            Regex("recaptcha|grecaptcha|hcaptcha|turnstile", RegexOption.IGNORE_CASE),
-            Regex("[\"'][A-Za-z-]*[Tt]oken[A-Za-z-]*[\"']\\s*[:,]")
+            Regex("recaptcha|grecaptcha|hcaptcha|turnstile", RegexOption.IGNORE_CASE)
         )
+        /** Encabezados candidatos para el token de consulta, del más probable al menos. */
+        val TOKEN_HEADERS = listOf("x-ord-token", "Authorization", "x-token", "token")
         private val INTERESTING_HEADERS = setOf("www-authenticate", "content-type", "server", "x-ord-error")
 
         /** Deja solo los últimos 10 dígitos (acepta +52, espacios, guiones). */

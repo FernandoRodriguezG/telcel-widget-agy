@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import mx.miwidget.bait.core.BaitClient
 import mx.miwidget.bait.data.PhoneStore
+import mx.miwidget.bait.data.TokenHeaderStore
 import mx.miwidget.bait.data.UsageCache
 import mx.miwidget.bait.widget.BaitWidget
 import java.util.concurrent.TimeUnit
@@ -30,7 +31,7 @@ class RefreshWorker(context: Context, params: WorkerParameters) : CoroutineWorke
             val cache = UsageCache(applicationContext)
             try {
                 val usage = withContext(Dispatchers.IO) {
-                    BaitClient(log = { Log.w(TAG, it) }).fetchUsage(phone)
+                    BaitClient(tokenHeader = TokenHeaderStore(applicationContext), log = { Log.w(TAG, it) }).fetchUsage(phone)
                 }
                 cache.save(usage)
             } catch (e: CancellationException) {

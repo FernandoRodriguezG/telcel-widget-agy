@@ -56,6 +56,7 @@ import mx.miwidget.bait.core.BaitClient
 import mx.miwidget.bait.core.BaitUsage
 import mx.miwidget.bait.core.WidgetLabels
 import mx.miwidget.bait.data.PhoneStore
+import mx.miwidget.bait.data.TokenHeaderStore
 import mx.miwidget.bait.data.UsageCache
 import mx.miwidget.bait.widget.BaitWidget
 import mx.miwidget.bait.widget.BaitWidgetReceiver
@@ -95,7 +96,7 @@ private fun SetupScreen() {
             busy = true
             message = null
             try {
-                val result = withContext(Dispatchers.IO) { BaitClient().fetchUsage(phone) }
+                val result = withContext(Dispatchers.IO) { BaitClient(tokenHeader = TokenHeaderStore(context)).fetchUsage(phone) }
                 if (persist) {
                     phoneStore.save(phone)
                     savedPhone = phone
