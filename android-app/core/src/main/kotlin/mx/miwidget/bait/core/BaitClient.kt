@@ -86,8 +86,10 @@ data class KeyDiscovery(
     val note: String,
     /** Encabezado en que el bundle envía el token de consulta (`setHeaders:{[Xi]:token}`), si se encontró. */
     val tokenHeader: String? = null,
-    /** `ordenarisKey` del bundle: encabezado `ordServicio` del login con contraseña y `consumoV3`. */
-    val legacyKey: String? = null
+    /** `ordenarisKey` del bundle: encabezado `ordServicio` de `consumoV3`. */
+    val legacyKey: String? = null,
+    /** Valor de `app-version` que la página agrega a todas sus peticiones. */
+    val appVersion: String? = null
 )
 
 /**
@@ -100,12 +102,16 @@ class BaitClient(
     private val tokenHeader: TokenHeaderMemory = TokenHeaderMemory.InMemory(),
     private val log: (String) -> Unit = {}
 ) {
+    /** `app-version` descubierto en la última lectura del bundle. */
+    private var appVersion: String? = null
+
     fun fetchServiceKey(): String = discoverKey().key
 
     fun discoverKey(): KeyDiscovery {
         var bundle: String? = null
         var tokenHeader: String? = null
         var legacyKey: String? = null
+        var version: String? = null
         val note = try {
             val html = http.get(HOME, emptyMap())
             bundle = MAIN_JS.find(html)?.groupValues?.get(1)
@@ -115,8 +121,10 @@ class BaitClient(
                 val js = http.get(bundleUrl(bundle), emptyMap())
                 tokenHeader = findTokenHeader(js)
                 legacyKey = LEGACY_KEY.find(js)?.groupValues?.get(1)?.lowercase()
+                version = findAppVersion(js)
+                appVersion = version
                 val key = ORD_SERVICE.find(js)?.groupValues?.get(1)
-                if (key != null) return KeyDiscovery(key.lowercase(), true, bundle, "OK", tokenHeader, legacyKey)
+                if (key != null) return KeyDiscovery(key.lowercase(), true, bundle, "OK", tokenHeader, legacyKey, version)
                 "$bundle no contiene xOrdService (${js.length} bytes)"
             }
         } catch (e: IOException) {
@@ -124,7 +132,7 @@ class BaitClient(
         }
         log("No se pudo obtener la llave dinámicamente de mibait.com: $note")
         log("Using fallback static service key due to dynamic fetch failure.")
-        return KeyDiscovery(FALLBACK_ORD_SERVICE_KEY, false, bundle, note, tokenHeader, legacyKey)
+        return KeyDiscovery(FALLBACK_ORD_SERVICE_KEY, false, bundle, note, tokenHeader, legacyKey, version)
     }
 
     /**
@@ -176,7 +184,7 @@ class BaitClient(
     @Throws(IOException::class)
     fun login(phone: String, password: String, key: String = FALLBACK_LEGACY_KEY): String {
         val body = JSONObject().put("operacion", "login").put("numero", phone).put("pass", password).toString()
-        val response = http.postJson(ACCESO_URL, legacyHeaders(key), body)
+        val response = http.postJson(ACCESO_URL, pageHeaders(), body)
         val json = runCatching { JSONObject(response.body) }.getOrNull()
         val access = json?.let { accessOf(it) }.orEmpty()
         val rejected = json != null && json.has("success") && !BaitParser.truthy(json.opt("success"))
@@ -194,7 +202,7 @@ class BaitClient(
     private fun logout(access: String, key: String) {
         val body = JSONObject().put("operacion", "logout").put("access", access).toString()
         try {
-            val response = http.postJson(ACCESO_URL, legacyHeaders(key), body)
+            val response = http.postJson(ACCESO_URL, pageHeaders(), body)
             if (response.code !in 200..299) log("Logout de Mi Bait respondió HTTP ${response.code}")
         } catch (e: IOException) {
             log("No se pudo cerrar la sesión de Mi Bait: ${e.message}")
@@ -204,7 +212,18 @@ class BaitClient(
     private fun accessOf(json: JSONObject): String =
         json.optString("access").ifEmpty { json.optJSONObject("data")?.optString("access").orEmpty() }
 
-    private fun legacyHeaders(key: String) = mapOf("Accept" to "application/json", "ordServicio" to key, "origen" to HOME)
+    /**
+     * Encabezados que la página pone a todas sus peticiones en producción (`{"app-version", origen}`).
+     * `loginLegacy` y `logoutLegacy` no agregan más: sin `ordServicio`.
+     */
+    private fun pageHeaders(): Map<String, String> = buildMap {
+        put("Accept", "application/json, text/plain, */*")
+        put("origen", HOME)
+        appVersion?.let { put("app-version", it) }
+    }
+
+    /** `getComsuption()` agrega `ordServicio: ordenarisKey`. */
+    private fun legacyHeaders(key: String) = pageHeaders() + ("ordServicio" to key)
 
     /** `POST /api/core/token` → `{ token, expires_in }`, como `requestToken()` en el bundle de mibait.com. */
     @Throws(IOException::class)
@@ -365,9 +384,10 @@ class BaitClient(
     ) {
         val key = discovery.legacyKey ?: FALLBACK_LEGACY_KEY
         lines += "Llave ordServicio: ${if (discovery.legacyKey != null) "del bundle" else "respaldo"} ${key.take(6)}…"
+        lines += "app-version: ${discovery.appVersion ?: "no encontrado"}"
         val access = try {
             val body = JSONObject().put("operacion", "login").put("numero", phone).put("pass", password).toString()
-            val response = http.postJson(ACCESO_URL, legacyHeaders(key), body)
+            val response = http.postJson(ACCESO_URL, pageHeaders(), body)
             val json = runCatching { JSONObject(response.body) }.getOrNull()
             val summary = if (json == null) mask(response.body.take(300)) else buildString {
                 append("campos ").append(json.keys().asSequence().sorted().joinToString())
@@ -382,7 +402,10 @@ class BaitClient(
                     .filter { it.lowercase() !in COOKIE_ATTRIBUTES }.distinct().toList()
                 lines += "  Cookies: ${names.joinToString()}"
             }
-            json?.let { accessOf(it) }?.ifEmpty { null }
+            val access = json?.let { accessOf(it) }?.ifEmpty { null }
+            // Sin access la respuesta no tiene datos personales: se muestra completa
+            if (access == null && response.body.length <= 300) lines += "  Cuerpo: ${mask(response.body)}"
+            access
         } catch (e: IOException) {
             lines += "Login: error ${e.message}"
             null
@@ -406,7 +429,7 @@ class BaitClient(
             lines += "consumoV3: error ${e.message}"
         } finally {
             try {
-                val response = http.postJson(ACCESO_URL, legacyHeaders(key), JSONObject().put("operacion", "logout").put("access", access).toString())
+                val response = http.postJson(ACCESO_URL, pageHeaders(), JSONObject().put("operacion", "logout").put("access", access).toString())
                 lines += "Logout: HTTP ${response.code}"
             } catch (e: IOException) {
                 lines += "Logout: error ${e.message}"
@@ -480,6 +503,21 @@ class BaitClient(
     private fun bundleUrl(bundle: String) = if (bundle.startsWith("http")) bundle else "$HOME/${bundle.removePrefix("/")}"
 
     companion object {
+        /**
+         * `const E={"app-version":Po.rE,…}` con `Po=g(8330)`: se resuelve el módulo y su export
+         * (`rE:()=>C` … `const C="1.2.3"`), o el primer `"app-version":"literal"`.
+         */
+        internal fun findAppVersion(js: String): String? {
+            Regex(""""app-version"\s*:\s*["']([^"']+)["']""").find(js)?.let { return it.groupValues[1] }
+            val ref = Regex(""""app-version"\s*:\s*([\w$]+)\.([\w$]+)""").find(js) ?: return null
+            val (alias, export) = ref.destructured
+            val module = Regex("""(?<![\w$.])${Regex.escape(alias)}=g\((\d+)\)""").find(js)?.groupValues?.get(1) ?: return null
+            val start = Regex("""(?<![\w$])$module\(\w+,\w+,\w+\)\{""").find(js)?.range?.last ?: return null
+            val body = js.substring(start, minOf(js.length, start + 2000))
+            val local = Regex("""(?<![\w$])${Regex.escape(export)}:\(\)=>([\w$]+)""").find(body)?.groupValues?.get(1) ?: return null
+            return Regex("""(?<![\w$.])${Regex.escape(local)}\s*=\s*["']([^"']+)["']""").find(body)?.groupValues?.get(1)
+        }
+
         /**
          * Nombre del encabezado del token: el bundle hace `Yr=(u,T)=>u.clone({setHeaders:{[Xi]:T}})` con
          * `Xi="X-…-Token"`. Se resuelve cada variable usada así y se prefiere la que termina en `-Token`.

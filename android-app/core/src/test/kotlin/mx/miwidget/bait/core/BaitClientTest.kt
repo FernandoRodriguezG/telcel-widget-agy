@@ -300,4 +300,24 @@ class BaitClientTest {
         assertTrue(report, report.contains("Cookies: SESSION, XSRF"))
         assertFalse(report, report.contains("abc"))
     }
+
+    @Test
+    fun findsAppVersionThroughModuleExport() {
+        val js = """var Po=g(8330);const E={"app-version":Po.rE,origen:window.location.origin};""" +
+            """8330(We,le,g){g.d(le,{rE:()=>C});const C="3.12.0"}"""
+        assertEquals("3.12.0", BaitClient.findAppVersion(js))
+        assertEquals("2.0", BaitClient.findAppVersion(""""app-version":"2.0""""))
+        assertNull(BaitClient.findAppVersion("nada"))
+    }
+
+    @Test
+    fun loginLikeThePageWithoutOrdServicio() {
+        val server = LoginServer()
+        BaitClient(server).fetchUsage("5512345678", password = "secreta 1")
+        val (_, loginHeaders, _) = server.calls[0]
+        assertNull(loginHeaders["ordServicio"])
+        assertEquals("https://mibait.com", loginHeaders["origen"])
+        assertEquals("0123456789abcdef0123456789abcdef", server.calls[1].second["ordServicio"])
+        assertNull(server.calls[2].second["ordServicio"])
+    }
 }
