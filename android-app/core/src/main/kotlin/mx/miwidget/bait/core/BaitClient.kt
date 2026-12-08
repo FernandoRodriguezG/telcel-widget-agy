@@ -181,6 +181,10 @@ class BaitClient(
         val access = json?.let { accessOf(it) }.orEmpty()
         val rejected = json != null && json.has("success") && !BaitParser.truthy(json.opt("success"))
         if (response.code in 200..299 && access.isNotEmpty() && !rejected) return access
+        // success sin access: la contraseña sí pasó; no pausar como si fuera rechazo
+        if (response.code in 200..299 && json != null && !rejected) {
+            throw BaitException("Mi Bait inició sesión pero no entregó el acceso (revisa el diagnóstico)")
+        }
         // Límite de consultas, caída del servidor o respuesta rara: no es culpa de la contraseña
         if (response.code == 429 || response.code >= 500 || json == null) throw BaitException(errorMessage(response))
         val detail = ConsumoV3Parser.message(json)
@@ -371,6 +375,13 @@ class BaitClient(
                 ConsumoV3Parser.message(json)?.let { append(", mensaje \"").append(mask(it)).append('"') }
             }
             report("Login", response, 0, summary)
+            // Solo nombres: si el acceso viaja en una cookie o encabezado, aquí se ve dónde (sin valores)
+            lines += "  Encabezados: ${response.headers.keys.sorted().joinToString()}"
+            response.headers.entries.firstOrNull { it.key.equals("Set-Cookie", ignoreCase = true) }?.let { cookie ->
+                val names = Regex("""(?:^|,\s*)([A-Za-z0-9_.-]+)=""").findAll(cookie.value).map { it.groupValues[1] }
+                    .filter { it.lowercase() !in COOKIE_ATTRIBUTES }.distinct().toList()
+                lines += "  Cookies: ${names.joinToString()}"
+            }
             json?.let { accessOf(it) }?.ifEmpty { null }
         } catch (e: IOException) {
             lines += "Login: error ${e.message}"
@@ -501,14 +512,16 @@ class BaitClient(
         private val HINT_PATTERNS = listOf(
             // Dónde procesa la página el consumo (campos de /get/consumption) y cómo pide status
             // Login con contraseña y consumoV3: encabezados extra y forma de la respuesta
-            Regex("consumoV3"),
-            Regex("operacion:\"login"),
-            Regex("app-version"),
-            Regex("proxima_recarga|mb_disponibles|datosVelocidad"),
+            // Cómo obtiene la página el access tras el login (respuesta, encabezado o cookie)
+            Regex("aplicacion/acceso"),
+            Regex("operacion:\"login|\"login_hbb\"|logoutLegacy"),
+            Regex("[.?]access\\b|access:"),
+            Regex("withCredentials"),
             Regex("recaptcha|grecaptcha|hcaptcha|turnstile", RegexOption.IGNORE_CASE)
         )
         /** Encabezados candidatos para el token de consulta, del más probable al menos. */
         val TOKEN_HEADERS = listOf("x-ord-token", "Authorization", "x-token", "token")
+        private val COOKIE_ATTRIBUTES = setOf("path", "domain", "expires", "max-age", "samesite")
         private val INTERESTING_HEADERS = setOf("www-authenticate", "content-type", "server", "x-ord-error")
 
         /** Deja solo los últimos 10 dígitos (acepta +52, espacios, guiones). */

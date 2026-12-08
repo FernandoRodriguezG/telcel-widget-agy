@@ -156,10 +156,10 @@ class BaitClientTest {
 
     @Test
     fun bundleHintsFindTokenHeaderNearConsumption() {
-        val js = "x".repeat(500) + """parse(e){return e.proxima_recarga}""" +
+        val js = "x".repeat(500) + """login(e){return this.http.post(u,e).pipe(map(r=>r.access))}""" +
             "y".repeat(500) + """grecaptcha.execute("site",{action:"consumo"})"""
         val hints = BaitClient().bundleHints(js)
-        assertTrue(hints.toString(), hints.any { it.contains("e.proxima_recarga") })
+        assertTrue(hints.toString(), hints.any { it.contains("r.access") })
         assertTrue(hints.toString(), hints.any { it.contains("grecaptcha") })
         assertEquals(2, hints.size)
     }
@@ -284,5 +284,20 @@ class BaitClientTest {
         listOf("secreta 1", "ACC-123", "Fulano", "f@x.mx", "5512345678").forEach {
             assertFalse("$it en: $report", report.contains(it))
         }
+    }
+
+    @Test
+    fun loginWithoutAccessIsNotTreatedAsWrongPassword() {
+        val http = object : HttpGet {
+            override fun get(url: String, headers: Map<String, String>) = ""
+            override fun postJson(url: String, headers: Map<String, String>, body: String) =
+                HttpResponse(200, """{"success":true}""", mapOf("Set-Cookie" to "SESSION=abc; Path=/; HttpOnly, XSRF=1; Path=/"))
+        }
+        val e = assertThrows(BaitException::class.java) { BaitClient(http).fetchUsage("5512345678", password = "x") }
+        assertFalse(e is BaitAuthException)
+        val report = BaitClient(http).diagnose("5512345678", password = "x")
+        assertTrue(report, report.contains("Encabezados: Set-Cookie"))
+        assertTrue(report, report.contains("Cookies: SESSION, XSRF"))
+        assertFalse(report, report.contains("abc"))
     }
 }
