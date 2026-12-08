@@ -11,7 +11,7 @@ import java.time.temporal.ChronoUnit
  * Validado contra tests/fixtures/bait junto con la versión JS.
  */
 object BaitParser {
-    private val MONTHS_ES = listOf(
+    internal val MONTHS_ES = listOf(
         "enero", "febrero", "marzo", "abril", "mayo", "junio",
         "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"
     )
@@ -99,7 +99,7 @@ object BaitParser {
     }
 
     /** Equivalente a `Number(x) || 0` de JS. */
-    private fun number(value: Any?): Double {
+    internal fun number(value: Any?): Double {
         val n = when (value) {
             is Number -> value.toDouble()
             is String -> value.trim().toDoubleOrNull() ?: 0.0
@@ -109,7 +109,7 @@ object BaitParser {
     }
 
     /** Veracidad estilo JS para `success` / `unlimited`. */
-    private fun truthy(value: Any?): Boolean = when (value) {
+    internal fun truthy(value: Any?): Boolean = when (value) {
         null, JSONObject.NULL -> false
         is Boolean -> value
         is Number -> value.toDouble() != 0.0 && !value.toDouble().isNaN()

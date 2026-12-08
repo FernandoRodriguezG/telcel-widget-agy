@@ -3,7 +3,7 @@
 App Android (Kotlin, Jetpack Compose + Glance) con un widget de pantalla de inicio que muestra el consumo de datos de una línea **Bait**: datos libres, vigencia con semáforo de días, medidor semicircular gastado/disponible y presupuesto diario. Mismo diseño que el widget Small de iOS (`src/MiBaitWidget.js`).
 
 > [!NOTE]
-> Bait no requiere contraseña: la app solo pide tu número a 10 dígitos y consulta `GET https://mibait.com/api/core/q/dn/{numero}/get/consumption` con la llave pública `x-ord-service` (descubierta en `mibait.com`, con respaldo local).
+> Desde diciembre de 2026 Mi Bait ya no deja consultar el consumo solo con el número: la app pide tu número y la contraseña de la app Mi Bait, inicia sesión (`aplicacion/acceso`), lee `consumoV3` y cierra la sesión en cada actualización.
 
 ## Instalación
 
@@ -25,13 +25,13 @@ Las actualizaciones se instalan encima sin perder tu número, siempre que vengan
 
 ## Uso
 
-- El widget se actualiza **cada hora** (WorkManager, solo con red) y **al tocarlo**.
+- El widget se actualiza **cada 6 horas** (4 veces al día; WorkManager, solo con red) y **al tocarlo**. Si Bait rechaza la contraseña, las actualizaciones automáticas se pausan hasta que la corrijas en la app, para no bloquear tu cuenta.
 - Si una actualización falla se muestra el último dato con `☁️`; los días restantes se recalculan cada día a partir de la vigencia guardada.
 - Para cambiar de línea: abre la app › **Cambiar o borrar número**.
 
 ## Privacidad
 
-- El número se guarda **cifrado (AES-256-GCM) con una llave del Android Keystore** que nunca sale del teléfono (equivalente al Keychain de iOS).
+- El número y la contraseña se guardan **cifrados (AES-256-GCM) con una llave del Android Keystore** que nunca sale del teléfono (equivalente al Keychain de iOS). Solo se envían a `mibait.com`, y el diagnóstico nunca muestra la contraseña, el token de sesión ni tu nombre o correo.
 - Los datos de la app se excluyen de respaldos en la nube y de transferencias entre dispositivos.
 - La app solo se conecta a `mibait.com`.
 

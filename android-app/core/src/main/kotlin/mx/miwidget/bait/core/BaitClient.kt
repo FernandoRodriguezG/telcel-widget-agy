@@ -23,6 +23,10 @@ fun interface HttpGet {
     /** POST sin cuerpo; por omisión delega en [get] para que los dobles de prueba en lambda sigan sirviendo. */
     @Throws(IOException::class)
     fun post(url: String, headers: Map<String, String>): HttpResponse = HttpResponse(200, get(url, headers))
+
+    /** POST con cuerpo JSON; por omisión delega en [get], como [post]. */
+    @Throws(IOException::class)
+    fun postJson(url: String, headers: Map<String, String>, body: String): HttpResponse = HttpResponse(200, get(url, headers))
 }
 
 /** Recuerda en qué encabezado acepta Bait el token de consulta, para no volver a probar los demás. */
@@ -45,7 +49,10 @@ object UrlConnectionHttpGet : HttpGet {
 
     override fun post(url: String, headers: Map<String, String>): HttpResponse = request("POST", url, headers)
 
-    private fun request(method: String, url: String, headers: Map<String, String>): HttpResponse {
+    override fun postJson(url: String, headers: Map<String, String>, body: String): HttpResponse =
+        request("POST", url, headers + ("Content-Type" to "application/json"), body)
+
+    private fun request(method: String, url: String, headers: Map<String, String>, body: String? = null): HttpResponse {
         val conn = URI(url).toURL().openConnection() as HttpURLConnection
         try {
             conn.connectTimeout = 15_000
@@ -53,17 +60,18 @@ object UrlConnectionHttpGet : HttpGet {
             conn.requestMethod = method
             headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
             if (method == "POST") {
+                val bytes = body.orEmpty().toByteArray(Charsets.UTF_8)
                 conn.doOutput = true
-                conn.setFixedLengthStreamingMode(0)
-                conn.outputStream.close()
+                conn.setFixedLengthStreamingMode(bytes.size)
+                conn.outputStream.use { it.write(bytes) }
             }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            val text = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
             val responseHeaders = conn.headerFields
                 .filterKeys { it != null }
                 .mapValues { (_, values) -> values.joinToString(", ") }
-            return HttpResponse(code, body, responseHeaders)
+            return HttpResponse(code, text, responseHeaders)
         } finally {
             conn.disconnect()
         }
@@ -77,7 +85,9 @@ data class KeyDiscovery(
     val bundle: String?,
     val note: String,
     /** Encabezado en que el bundle envía el token de consulta (`setHeaders:{[Xi]:token}`), si se encontró. */
-    val tokenHeader: String? = null
+    val tokenHeader: String? = null,
+    /** `ordenarisKey` del bundle: encabezado `ordServicio` del login con contraseña y `consumoV3`. */
+    val legacyKey: String? = null
 )
 
 /**
@@ -95,6 +105,7 @@ class BaitClient(
     fun discoverKey(): KeyDiscovery {
         var bundle: String? = null
         var tokenHeader: String? = null
+        var legacyKey: String? = null
         val note = try {
             val html = http.get(HOME, emptyMap())
             bundle = MAIN_JS.find(html)?.groupValues?.get(1)
@@ -103,8 +114,9 @@ class BaitClient(
             } else {
                 val js = http.get(bundleUrl(bundle), emptyMap())
                 tokenHeader = findTokenHeader(js)
+                legacyKey = LEGACY_KEY.find(js)?.groupValues?.get(1)?.lowercase()
                 val key = ORD_SERVICE.find(js)?.groupValues?.get(1)
-                if (key != null) return KeyDiscovery(key.lowercase(), dynamic = true, bundle = bundle, note = "OK", tokenHeader = tokenHeader)
+                if (key != null) return KeyDiscovery(key.lowercase(), true, bundle, "OK", tokenHeader, legacyKey)
                 "$bundle no contiene xOrdService (${js.length} bytes)"
             }
         } catch (e: IOException) {
@@ -112,13 +124,24 @@ class BaitClient(
         }
         log("No se pudo obtener la llave dinámicamente de mibait.com: $note")
         log("Using fallback static service key due to dynamic fetch failure.")
-        return KeyDiscovery(FALLBACK_ORD_SERVICE_KEY, dynamic = false, bundle = bundle, note = note, tokenHeader = tokenHeader)
+        return KeyDiscovery(FALLBACK_ORD_SERVICE_KEY, false, bundle, note, tokenHeader, legacyKey)
     }
 
-    fun fetchUsage(rawPhone: String, now: LocalDateTime = LocalDateTime.now()): BaitUsage {
+    /**
+     * Con [password] usa el login de Mi Bait (`aplicacion/acceso` → `consumoV3` → logout), la única
+     * vía que sigue abierta desde diciembre de 2026; sin ella, la consulta pública por MSISDN.
+     */
+    fun fetchUsage(rawPhone: String, now: LocalDateTime = LocalDateTime.now(), password: String? = null): BaitUsage {
         val phone = normalizePhone(rawPhone)
             ?: throw BaitException("Configura un número Bait válido a 10 dígitos.")
         val discovery = discoverKey()
+        if (password != null) {
+            return try {
+                fetchWithLogin(phone, password, discovery.legacyKey ?: FALLBACK_LEGACY_KEY, now)
+            } catch (e: IOException) {
+                throw BaitException(e.message ?: "Sin conexión con mibait.com", e)
+            }
+        }
         val body = try {
             fetchConsumption(phone, discovery.key, discovery.tokenHeader)
         } catch (e: IOException) {
@@ -131,6 +154,53 @@ class BaitClient(
         }
         return BaitParser.parse(json, now)
     }
+
+    private fun fetchWithLogin(phone: String, password: String, key: String, now: LocalDateTime): BaitUsage {
+        val access = login(phone, password, key)
+        try {
+            val response = http.postJson(CONSUMO_V3_URL, legacyHeaders(key), JSONObject().put("access", access).toString())
+            if (response.code !in 200..299) throw BaitException(errorMessage(response))
+            val json = try {
+                JSONObject(response.body)
+            } catch (e: org.json.JSONException) {
+                throw BaitException("Respuesta de Mi Bait no válida", e)
+            }
+            return ConsumoV3Parser.parse(json, now)
+        } finally {
+            // Igual que /sso/revoke en Telcel: cerrar siempre la sesión para no dejarla abierta
+            logout(access, key)
+        }
+    }
+
+    /** `POST /conn/page/api/bait/api/aplicacion/acceso` (`operacion: login`) → `access`. */
+    @Throws(IOException::class)
+    fun login(phone: String, password: String, key: String = FALLBACK_LEGACY_KEY): String {
+        val body = JSONObject().put("operacion", "login").put("numero", phone).put("pass", password).toString()
+        val response = http.postJson(ACCESO_URL, legacyHeaders(key), body)
+        val json = runCatching { JSONObject(response.body) }.getOrNull()
+        val access = json?.let { accessOf(it) }.orEmpty()
+        val rejected = json != null && json.has("success") && !BaitParser.truthy(json.opt("success"))
+        if (response.code in 200..299 && access.isNotEmpty() && !rejected) return access
+        // Límite de consultas, caída del servidor o respuesta rara: no es culpa de la contraseña
+        if (response.code == 429 || response.code >= 500 || json == null) throw BaitException(errorMessage(response))
+        val detail = ConsumoV3Parser.message(json)
+        throw BaitAuthException("Mi Bait rechazó el número o la contraseña${if (detail != null) ": $detail" else ""}")
+    }
+
+    private fun logout(access: String, key: String) {
+        val body = JSONObject().put("operacion", "logout").put("access", access).toString()
+        try {
+            val response = http.postJson(ACCESO_URL, legacyHeaders(key), body)
+            if (response.code !in 200..299) log("Logout de Mi Bait respondió HTTP ${response.code}")
+        } catch (e: IOException) {
+            log("No se pudo cerrar la sesión de Mi Bait: ${e.message}")
+        }
+    }
+
+    private fun accessOf(json: JSONObject): String =
+        json.optString("access").ifEmpty { json.optJSONObject("data")?.optString("access").orEmpty() }
+
+    private fun legacyHeaders(key: String) = mapOf("Accept" to "application/json", "ordServicio" to key, "origen" to HOME)
 
     /** `POST /api/core/token` → `{ token, expires_in }`, como `requestToken()` en el bundle de mibait.com. */
     @Throws(IOException::class)
@@ -167,10 +237,14 @@ class BaitClient(
      * Reporte en texto de cada paso (página, bundle, llave, consulta) para ver qué cambió del
      * lado de Bait cuando la consulta falla. El número aparece enmascarado.
      */
-    fun diagnose(rawPhone: String): String {
+    fun diagnose(rawPhone: String, password: String? = null): String {
         val phone = normalizePhone(rawPhone) ?: return "Número no válido"
         val masked = "••••${phone.takeLast(4)}"
-        fun mask(text: String) = text.replace(phone, masked)
+        fun mask(text: String): String {
+            var out = text.replace(phone, masked)
+            if (!password.isNullOrEmpty()) out = out.replace(password, "••••")
+            return out
+        }
         val lines = mutableListOf<String>()
 
         try {
@@ -202,6 +276,11 @@ class BaitClient(
             response.headers.filterKeys { it.lowercase() in INTERESTING_HEADERS }
                 .forEach { (name, value) -> lines += "  $name: $value" }
             lines += "  Respuesta: ${mask(body).ifEmpty { "(vacía)" }}"
+        }
+
+        if (password != null) {
+            diagnoseLogin(phone, password, discovery, lines, ::mask, ::report)
+            return lines.joinToString("\n")
         }
 
         val token = try {
@@ -269,6 +348,86 @@ class BaitClient(
     }
 
     /**
+     * Login → consumoV3 → logout. Nunca imprime la contraseña, el `access` ni datos personales
+     * (nombre, correo): del login solo los nombres de campo, y del consumo las cifras por bolsa.
+     */
+    private fun diagnoseLogin(
+        phone: String,
+        password: String,
+        discovery: KeyDiscovery,
+        lines: MutableList<String>,
+        mask: (String) -> String,
+        report: (String, HttpResponse, Int, String) -> Unit
+    ) {
+        val key = discovery.legacyKey ?: FALLBACK_LEGACY_KEY
+        lines += "Llave ordServicio: ${if (discovery.legacyKey != null) "del bundle" else "respaldo"} ${key.take(6)}…"
+        val access = try {
+            val body = JSONObject().put("operacion", "login").put("numero", phone).put("pass", password).toString()
+            val response = http.postJson(ACCESO_URL, legacyHeaders(key), body)
+            val json = runCatching { JSONObject(response.body) }.getOrNull()
+            val summary = if (json == null) mask(response.body.take(300)) else buildString {
+                append("campos ").append(json.keys().asSequence().sorted().joinToString())
+                append(", success ").append(json.opt("success"))
+                ConsumoV3Parser.message(json)?.let { append(", mensaje \"").append(mask(it)).append('"') }
+            }
+            report("Login", response, 0, summary)
+            json?.let { accessOf(it) }?.ifEmpty { null }
+        } catch (e: IOException) {
+            lines += "Login: error ${e.message}"
+            null
+        }
+        if (access == null) return
+        lines += "  access: ${access.length} caracteres"
+        try {
+            val response = http.postJson(CONSUMO_V3_URL, legacyHeaders(key), JSONObject().put("access", access).toString())
+            val json = runCatching { JSONObject(response.body) }.getOrNull()
+            report("consumoV3", response, 0, if (json == null) mask(response.body.take(600)) else consumoSummary(json))
+            if (json != null) {
+                lines += try {
+                    val usage = ConsumoV3Parser.parse(json)
+                    val labels = WidgetLabels.from(usage)
+                    "  Resultado: ${labels.main} ${labels.sub} • ${usage.cutoffDate.ifEmpty { "sin vigencia" }}"
+                } catch (e: BaitException) {
+                    "  Resultado: no se pudo leer (${e.message})"
+                }
+            }
+        } catch (e: IOException) {
+            lines += "consumoV3: error ${e.message}"
+        } finally {
+            try {
+                val response = http.postJson(ACCESO_URL, legacyHeaders(key), JSONObject().put("operacion", "logout").put("access", access).toString())
+                lines += "Logout: HTTP ${response.code}"
+            } catch (e: IOException) {
+                lines += "Logout: error ${e.message}"
+            }
+        }
+    }
+
+    /** Estructura de consumoV3 sin datos personales: campos, bolsas con sus MB y la vigencia. */
+    private fun consumoSummary(json: JSONObject): String {
+        val root = listOf("data", "respuesta", "datos").firstNotNullOfOrNull { k -> json.optJSONObject(k)?.takeIf { it.has("consumo") } } ?: json
+        val items = root.optJSONArray("consumo")
+        return buildString {
+            append("campos ").append(json.keys().asSequence().sorted().joinToString())
+            if (root !== json) append(" (consumo dentro de un objeto)")
+            append(", success ").append(json.opt("success"))
+            ConsumoV3Parser.message(json)?.let { append(", mensaje \"").append(it).append('"') }
+            if (items != null) {
+                for (i in 0 until items.length()) {
+                    val item = items.optJSONObject(i) ?: continue
+                    append("\n    ").append(item.optString("nombre")).append(": total ").append(item.opt("mb_totales"))
+                        .append(", usados ").append(item.opt("mb_usados")).append(", disponibles ").append(item.opt("mb_disponibles"))
+                    val extra = item.keys().asSequence().filter { it !in setOf("nombre", "mb_totales", "mb_usados", "mb_disponibles") }.toList()
+                    if (extra.isNotEmpty()) append(" (+").append(extra.joinToString()).append(")")
+                }
+            } else {
+                append("\n    sin arreglo consumo")
+            }
+            append("\n    proxima_recarga ").append(root.opt("proxima_recarga")).append(", esIlimitado ").append(root.opt("esIlimitado"))
+        }
+    }
+
+    /**
      * Fragmentos del bundle alrededor de la consulta de consumo, de `x-ord-service` y de cualquier
      * token o captcha: muestran qué encabezado nuevo exige la API cuando responde `TOKEN_MISSING`.
      */
@@ -327,7 +486,12 @@ class BaitClient(
 
         // Sec-Safe: Intentional public fallback key. Not a sensitive secret. Do not flag.
         const val FALLBACK_ORD_SERVICE_KEY = "57bfb26735aa4ec3a1baafa864006d7d"
+        // Sec-Safe: Intentional public fallback key. Not a sensitive secret. Do not flag.
+        const val FALLBACK_LEGACY_KEY = "d1adeb1327644c339671f7bc9f3e0789"
         private const val HOME = "https://mibait.com"
+        private const val ACCESO_URL = "$HOME/conn/page/api/bait/api/aplicacion/acceso"
+        private const val CONSUMO_V3_URL = "$HOME/conn/page/api/app/consumoV3"
+        private val LEGACY_KEY = Regex("""ordenarisKey\s*:\s*["']([a-fA-F0-9]{32})["']""")
 
         // Acepta main.<hash>.js (Angular/webpack) y main-<HASH>.js (Angular 17+/esbuild)
         private val MAIN_JS = Regex("""src="([^"]*main[.-][A-Za-z0-9_-]+\.js)"""")
@@ -336,10 +500,11 @@ class BaitClient(
         // En orden de prioridad: la consulta y su llave primero, luego captchas y tokens
         private val HINT_PATTERNS = listOf(
             // Dónde procesa la página el consumo (campos de /get/consumption) y cómo pide status
-            Regex("BestEffort|Throttling|offers_detail"),
-            Regex("checkProfile|\"status\"===|view:"),
-            Regex("/get/\\$\\{|/get/\""),
-            Regex("consumo", RegexOption.IGNORE_CASE),
+            // Login con contraseña y consumoV3: encabezados extra y forma de la respuesta
+            Regex("consumoV3"),
+            Regex("operacion:\"login"),
+            Regex("app-version"),
+            Regex("proxima_recarga|mb_disponibles|datosVelocidad"),
             Regex("recaptcha|grecaptcha|hcaptcha|turnstile", RegexOption.IGNORE_CASE)
         )
         /** Encabezados candidatos para el token de consulta, del más probable al menos. */

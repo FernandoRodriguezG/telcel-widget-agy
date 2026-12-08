@@ -15,6 +15,7 @@ import androidx.work.WorkerParameters
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import mx.miwidget.bait.core.BaitAuthException
 import mx.miwidget.bait.core.BaitClient
 import mx.miwidget.bait.data.PhoneStore
 import mx.miwidget.bait.data.TokenHeaderStore
@@ -26,16 +27,23 @@ import java.util.concurrent.TimeUnit
 class RefreshWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
-        val phone = PhoneStore(applicationContext).get()
+        val store = PhoneStore(applicationContext)
+        val phone = store.get()
         if (phone != null) {
             val cache = UsageCache(applicationContext)
             try {
                 val usage = withContext(Dispatchers.IO) {
-                    BaitClient(tokenHeader = TokenHeaderStore(applicationContext), log = { Log.w(TAG, it) }).fetchUsage(phone)
+                    BaitClient(tokenHeader = TokenHeaderStore(applicationContext), log = { Log.w(TAG, it) })
+                        .fetchUsage(phone, password = store.getPassword())
                 }
                 cache.save(usage)
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: BaitAuthException) {
+                // Reintentar solo con una contraseña rechazada podría bloquear la cuenta: se espera a que la corrijas
+                Log.w(TAG, "Contraseña rechazada; se pausan las actualizaciones", e)
+                cache.markStale("${e.message}. Ábrela para corregir la contraseña.")
+                cancel(applicationContext)
             } catch (e: Exception) {
                 Log.w(TAG, "Actualización fallida", e)
                 cache.markStale(e.message ?: "Error desconocido")
@@ -50,8 +58,8 @@ class RefreshWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         private const val PERIODIC_WORK = "bait_refresh_periodic"
         private const val NOW_WORK = "bait_refresh_now"
 
-        // mibait.com aplica límites por IP: una consulta por hora basta para el widget
-        private const val REFRESH_HOURS = 1L
+        // Cada actualización inicia y cierra sesión en Mi Bait y hay límite de consultas: 4 al día
+        private const val REFRESH_HOURS = 6L
 
         private val networkConstraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -60,7 +68,8 @@ class RefreshWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         fun schedule(context: Context) {
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
                 PERIODIC_WORK,
-                ExistingPeriodicWorkPolicy.KEEP,
+                // UPDATE aplica el nuevo intervalo a instalaciones que tenían el trabajo cada hora
+                ExistingPeriodicWorkPolicy.UPDATE,
                 PeriodicWorkRequestBuilder<RefreshWorker>(REFRESH_HOURS, TimeUnit.HOURS)
                     .setConstraints(networkConstraints)
                     .build()

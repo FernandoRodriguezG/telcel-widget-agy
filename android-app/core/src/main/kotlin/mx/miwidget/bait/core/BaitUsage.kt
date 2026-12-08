@@ -6,7 +6,10 @@ import java.time.LocalDate
 import java.time.temporal.ChronoUnit
 
 /** Error de negocio o de red mostrado al usuario tal cual. */
-class BaitException(message: String, cause: Throwable? = null) : Exception(message, cause)
+open class BaitException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+/** Mi Bait rechazó el número o la contraseña: no conviene reintentar solo (podría bloquear la cuenta). */
+class BaitAuthException(message: String) : BaitException(message)
 
 data class BaitBucket(
     val id: String,

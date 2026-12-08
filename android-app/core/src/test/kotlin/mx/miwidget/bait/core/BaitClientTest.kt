@@ -156,10 +156,10 @@ class BaitClientTest {
 
     @Test
     fun bundleHintsFindTokenHeaderNearConsumption() {
-        val js = "x".repeat(500) + """parse(e){return e.data.BestEffort.resume.unused}""" +
+        val js = "x".repeat(500) + """parse(e){return e.proxima_recarga}""" +
             "y".repeat(500) + """grecaptcha.execute("site",{action:"consumo"})"""
         val hints = BaitClient().bundleHints(js)
-        assertTrue(hints.toString(), hints.any { it.contains("resume.unused") })
+        assertTrue(hints.toString(), hints.any { it.contains("e.proxima_recarga") })
         assertTrue(hints.toString(), hints.any { it.contains("grecaptcha") })
         assertEquals(2, hints.size)
     }
@@ -195,5 +195,94 @@ class BaitClientTest {
         BaitClient(server, memory).fetchUsage("5512345678", LocalDateTime.parse("2026-10-20T10:09"))
         assertEquals(1, server.consumption.size)
         assertEquals("X-Consulta-Token", memory.header)
+    }
+
+    /** Simula el login de Mi Bait: registra cada POST y responde según la operación. */
+    private class LoginServer(
+        private val password: String = "secreta 1",
+        private val consumo: HttpResponse? = null
+    ) : HttpGet {
+        val calls = mutableListOf<Triple<String, Map<String, String>, org.json.JSONObject>>()
+        override fun get(url: String, headers: Map<String, String>) = fetch(url, headers).body
+        override fun fetch(url: String, headers: Map<String, String>) = when {
+            url == "https://mibait.com" -> HttpResponse(200, """<script src="main.abc.js"></script>""")
+            url.endsWith("main.abc.js") -> HttpResponse(200, """{xOrdService:"57bfb26735aa4ec3a1baafa864006d7d",ordenarisKey:"0123456789abcdef0123456789abcdef"}""")
+            else -> HttpResponse(404, "")
+        }
+        override fun postJson(url: String, headers: Map<String, String>, body: String): HttpResponse {
+            val json = org.json.JSONObject(body)
+            calls += Triple(url, headers, json)
+            return when {
+                url.endsWith("/aplicacion/acceso") && json.optString("operacion") == "login" ->
+                    if (json.optString("pass") == password && json.optString("numero") == "5512345678")
+                        HttpResponse(200, """{"success":true,"access":"ACC-123","numero":"5512345678","nombre":"Fulano","email":"f@x.mx"}""")
+                    else HttpResponse(200, """{"success":false,"mensaje":"Usuario o contraseña incorrectos"}""")
+                url.endsWith("/aplicacion/acceso") -> HttpResponse(200, """{"success":true}""")
+                url.endsWith("/consumoV3") -> consumo ?: HttpResponse(
+                    200,
+                    """{"success":true,"proxima_recarga":"2026-12-28","consumo":[{"nombre":"datosVelocidadNormal","mb_totales":12288,"mb_usados":2048,"mb_disponibles":10240}]}"""
+                )
+                else -> HttpResponse(404, "")
+            }
+        }
+    }
+
+    @Test
+    fun loginFetchesConsumoV3AndAlwaysLogsOut() {
+        val server = LoginServer()
+        val usage = BaitClient(server).fetchUsage("5512345678", LocalDateTime.parse("2026-12-08T10:00"), password = "secreta 1")
+        assertEquals(10240.0, usage.availableMB, 0.0)
+        assertEquals(listOf("login", "consumoV3", "logout"), server.calls.map { (url, _, body) ->
+            if (url.endsWith("/consumoV3")) "consumoV3" else body.optString("operacion")
+        })
+        val (_, consumoHeaders, consumoBody) = server.calls[1]
+        assertEquals("ACC-123", consumoBody.getString("access"))
+        assertEquals("0123456789abcdef0123456789abcdef", consumoHeaders["ordServicio"])
+        assertEquals("ACC-123", server.calls[2].third.getString("access"))
+    }
+
+    @Test
+    fun logsOutEvenWhenConsumoFails() {
+        val server = LoginServer(consumo = HttpResponse(500, """{"success":false,"mensaje":"Servicio no disponible"}"""))
+        val e = assertThrows(BaitException::class.java) {
+            BaitClient(server).fetchUsage("5512345678", password = "secreta 1")
+        }
+        assertEquals("Mi Bait: Servicio no disponible (HTTP 500)", e.message)
+        assertEquals("logout", server.calls.last().third.optString("operacion"))
+    }
+
+    @Test
+    fun wrongPasswordIsAuthErrorWithoutConsumoOrLogout() {
+        val server = LoginServer()
+        val e = assertThrows(BaitAuthException::class.java) {
+            BaitClient(server).fetchUsage("5512345678", password = "otra")
+        }
+        assertEquals("Mi Bait rechazó el número o la contraseña: Usuario o contraseña incorrectos", e.message)
+        assertEquals(1, server.calls.size)
+    }
+
+    @Test
+    fun rateLimitOnLoginIsNotAuthError() {
+        val http = object : HttpGet {
+            override fun get(url: String, headers: Map<String, String>) = ""
+            override fun postJson(url: String, headers: Map<String, String>, body: String) =
+                HttpResponse(429, """{"success":false,"mensaje":"Has excedido el número de consultas permitidas."}""")
+        }
+        val e = assertThrows(BaitException::class.java) { BaitClient(http).fetchUsage("5512345678", password = "x") }
+        assertFalse(e is BaitAuthException)
+        assertEquals("Mi Bait: Has excedido el número de consultas permitidas. (HTTP 429)", e.message)
+    }
+
+    @Test
+    fun loginDiagnosticHidesPasswordAccessAndPersonalData() {
+        val report = BaitClient(LoginServer()).diagnose("5512345678", password = "secreta 1")
+        assertTrue(report, report.contains("Login: HTTP 200"))
+        assertTrue(report, report.contains("campos access, email, nombre, numero, success"))
+        assertTrue(report, report.contains("datosVelocidadNormal: total 12288, usados 2048, disponibles 10240"))
+        assertTrue(report, report.contains("Resultado: 10.00 GB libres de 12.0 GB"))
+        assertTrue(report, report.contains("Logout: HTTP 200"))
+        listOf("secreta 1", "ACC-123", "Fulano", "f@x.mx", "5512345678").forEach {
+            assertFalse("$it en: $report", report.contains(it))
+        }
     }
 }

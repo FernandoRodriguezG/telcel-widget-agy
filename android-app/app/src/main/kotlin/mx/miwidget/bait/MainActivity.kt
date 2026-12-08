@@ -46,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.glance.appwidget.updateAll
 import kotlinx.coroutines.CancellationException
@@ -84,28 +85,36 @@ private fun SetupScreen() {
     val cache = remember { UsageCache(context) }
 
     var savedPhone by remember { mutableStateOf(phoneStore.get()) }
+    // false también cuando quieres cambiarla: la guardada se conserva hasta validar la nueva
+    var hasPassword by remember { mutableStateOf(phoneStore.getPassword() != null) }
     var usage by remember { mutableStateOf(cache.load()) }
     var input by remember { mutableStateOf("") }
+    var passwordInput by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf(cache.lastError()?.let { "Última actualización fallida: $it" }) }
     var diagnostic by remember { mutableStateOf<String?>(null) }
 
-    // Valida el número contra /get/consumption antes de guardarlo (como validateBaitPhone en iOS)
-    fun fetch(phone: String, persist: Boolean) {
+    // Inicia sesión y consulta antes de guardar (como validateBaitPhone en iOS): nada se guarda si Bait lo rechaza
+    fun fetch(phone: String, password: String?, persist: Boolean) {
         scope.launch {
             busy = true
             message = null
             try {
-                val result = withContext(Dispatchers.IO) { BaitClient(tokenHeader = TokenHeaderStore(context)).fetchUsage(phone) }
+                val result = withContext(Dispatchers.IO) {
+                    BaitClient(tokenHeader = TokenHeaderStore(context)).fetchUsage(phone, password = password)
+                }
                 if (persist) {
                     phoneStore.save(phone)
+                    if (password != null) phoneStore.savePassword(password)
                     savedPhone = phone
+                    hasPassword = password != null
                     input = ""
+                    passwordInput = ""
                 }
                 cache.save(result)
                 RefreshWorker.schedule(context)
                 usage = cache.load()
-                message = "Listo. El widget se actualiza cada hora o al tocarlo."
+                message = "Listo. El widget se actualiza cada 6 horas o al tocarlo."
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -117,6 +126,19 @@ private fun SetupScreen() {
                 busy = false
             }
         }
+    }
+
+    @Composable
+    fun PasswordField() {
+        OutlinedTextField(
+            value = passwordInput,
+            onValueChange = { passwordInput = it.take(64) },
+            label = { Text("Contraseña de Mi Bait") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            modifier = Modifier.fillMaxWidth()
+        )
     }
 
     Column(
@@ -132,8 +154,8 @@ private fun SetupScreen() {
         val phone = savedPhone
         if (phone == null) {
             Text(
-                "Para mostrar tu consumo en vivo, escribe tu número Bait a 10 dígitos. " +
-                    "Se guarda cifrado solo en este teléfono; no se necesita contraseña.",
+                "Escribe tu número Bait y la contraseña con la que entras a la app Mi Bait. " +
+                    "Se guardan cifrados solo en este teléfono y se usan para consultar tu consumo 4 veces al día.",
                 style = MaterialTheme.typography.bodyMedium
             )
             OutlinedTextField(
@@ -144,19 +166,43 @@ private fun SetupScreen() {
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                 modifier = Modifier.fillMaxWidth()
             )
+            PasswordField()
             Button(
                 enabled = !busy,
                 onClick = {
                     val normalized = BaitClient.normalizePhone(input)
-                    if (normalized == null) message = "Escribe un número Bait válido a 10 dígitos." else fetch(normalized, persist = true)
+                    when {
+                        normalized == null -> message = "Escribe un número Bait válido a 10 dígitos."
+                        passwordInput.isEmpty() -> message = "Escribe tu contraseña de Mi Bait."
+                        else -> fetch(normalized, passwordInput, persist = true)
+                    }
                 },
                 modifier = Modifier.fillMaxWidth()
             ) { Text(if (busy) "Validando…" else "Validar y guardar") }
         } else {
             Text("Línea •••• ${phone.takeLast(4)}", style = MaterialTheme.typography.titleMedium)
             usage?.let { UsageCard(it) }
-            Button(enabled = !busy, onClick = { fetch(phone, persist = false) }, modifier = Modifier.fillMaxWidth()) {
-                Text(if (busy) "Actualizando…" else "Actualizar ahora")
+            if (!hasPassword) {
+                Text(
+                    "Mi Bait ya no deja consultar el consumo sin iniciar sesión. Escribe la contraseña con la que " +
+                        "entras a la app Mi Bait; se guarda cifrada solo en este teléfono.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                PasswordField()
+                Button(
+                    enabled = !busy,
+                    onClick = {
+                        if (passwordInput.isEmpty()) message = "Escribe tu contraseña de Mi Bait."
+                        else fetch(phone, passwordInput, persist = true)
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text(if (busy) "Validando…" else "Validar y guardar contraseña") }
+            } else {
+                Button(
+                    enabled = !busy,
+                    onClick = { fetch(phone, phoneStore.getPassword(), persist = false) },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text(if (busy) "Actualizando…" else "Actualizar ahora") }
             }
             val widgetManager = remember { AppWidgetManager.getInstance(context) }
             if (widgetManager.isRequestPinAppWidgetSupported) {
@@ -167,6 +213,9 @@ private fun SetupScreen() {
                     modifier = Modifier.fillMaxWidth()
                 ) { Text("Agregar widget a la pantalla de inicio") }
             }
+            if (hasPassword) {
+                TextButton(enabled = !busy, onClick = { hasPassword = false }) { Text("Cambiar contraseña") }
+            }
             TextButton(
                 enabled = !busy,
                 onClick = {
@@ -174,8 +223,9 @@ private fun SetupScreen() {
                     cache.clear()
                     RefreshWorker.cancel(context)
                     savedPhone = null
+                    hasPassword = false
                     usage = null
-                    message = "Número borrado."
+                    message = "Número y contraseña borrados."
                     scope.launch { BaitWidget().updateAll(context) }
                 }
             ) { Text("Cambiar o borrar número") }
@@ -183,18 +233,20 @@ private fun SetupScreen() {
 
         message?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.secondary) }
 
-        // Disponible también sin número guardado: si Bait rechaza la validación, el número nunca se guarda
+        // Disponible también sin número guardado: si Bait rechaza la validación, nada se guarda.
+        // Con contraseña (guardada o escrita) prueba el login; nunca la muestra en el reporte.
         TextButton(
             enabled = !busy,
             onClick = {
                 val target = savedPhone ?: BaitClient.normalizePhone(input)
+                val password = passwordInput.ifEmpty { null } ?: phoneStore.getPassword()
                 if (target == null) {
                     message = "Escribe un número Bait válido a 10 dígitos para el diagnóstico."
                 } else scope.launch {
                     busy = true
                     diagnostic = "Revisando conexión con mibait.com…"
                     diagnostic = try {
-                        withContext(Dispatchers.IO) { BaitClient().diagnose(target) }
+                        withContext(Dispatchers.IO) { BaitClient().diagnose(target, password) }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
