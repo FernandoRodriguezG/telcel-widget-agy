@@ -513,10 +513,10 @@ class BaitClient(
             // Dónde procesa la página el consumo (campos de /get/consumption) y cómo pide status
             // Login con contraseña y consumoV3: encabezados extra y forma de la respuesta
             // Cómo obtiene la página el access tras el login (respuesta, encabezado o cookie)
-            Regex("aplicacion/acceso"),
-            Regex("operacion:\"login|\"login_hbb\"|logoutLegacy"),
-            Regex("[.?]access\\b|access:"),
-            Regex("withCredentials"),
+            // loginLegacy envía C.c({...datos, operation:"login"}): el mapeo de C.c define el cuerpo real
+            Regex("operacion:[\\w$]+\\.operation|[\\w$]+\\.operation\\b"),
+            Regex("pass(word)?\\s*:\\s*[\\w$]+\\.|contrase(n|ñ)a\\s*:", RegexOption.IGNORE_CASE),
+            Regex("numero:[\\w$]+\\.(number|phone|dn)"),
             Regex("recaptcha|grecaptcha|hcaptcha|turnstile", RegexOption.IGNORE_CASE)
         )
         /** Encabezados candidatos para el token de consulta, del más probable al menos. */
